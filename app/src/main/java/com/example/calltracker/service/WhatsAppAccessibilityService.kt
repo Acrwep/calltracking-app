@@ -33,16 +33,39 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private val processedMessages = mutableSetOf<Int>()
     private val initializedChats = mutableSetOf<String>()
     private val processedCalls = mutableSetOf<Int>()
+    private var lastInputText: String? = null
+    private var pendingSentText: String? = null
+    private var pendingSentTextTime: Long = 0
+    private var serviceCreateTime: Long = 0
+
+    private fun saveLastChatName(name: String) {
+        if (name == "Unknown") return
+        val prefs = applicationContext.getSharedPreferences("whatsapp_prefs", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("last_chat_name", name).apply()
+    }
+
+    private fun getLastChatName(): String {
+        val prefs = applicationContext.getSharedPreferences("whatsapp_prefs", android.content.Context.MODE_PRIVATE)
+        return prefs.getString("last_chat_name", "Unknown") ?: "Unknown"
+    }
 
     override fun onCreate() {
         super.onCreate()
+        serviceCreateTime = System.currentTimeMillis()
+        android.util.Log.d("POCO_DEBUG", "1. Service onCreate called. State reset. Time: $serviceCreateTime")
         android.util.Log.d("WhatsAppAccessibility", "onCreate called")
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service connected at ${System.currentTimeMillis()}")
         android.util.Log.d("WhatsAppAccessibility", "onServiceConnected called")
         repository = TrackerRepository(applicationContext)
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service unbound. Intent: $intent")
+        return super.onUnbind(intent)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -54,19 +77,131 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 return
             }
 
-            val rootNode = rootInActiveWindow ?: return
+            // 1. Log event arrival
+            val eventTypeStr = AccessibilityEvent.eventTypeToString(event.eventType)
+            val className = event.className?.toString() ?: "null"
+            val eventText = event.text.joinToString(", ")
+            val isWhatsAppChat = className.contains("Conversation") || className.contains("Message")
+            
+            android.util.Log.d("POCO_DEBUG_EVENT", "Event: type=$eventTypeStr, package=$packageName, class=$className, text=[$eventText], inChatScreen=$isWhatsAppChat")
+
+            // On HyperOS, rootInActiveWindow can be null when the keyboard shifts the layout.
+            // We intercept the send button click FIRST, before doing any rootNode checks.
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                val source = event.source
+                if (source != null && (source.viewIdResourceName == "com.whatsapp:id/send" || source.contentDescription?.toString()?.equals("Send", ignoreCase = true) == true)) {
+                    android.util.Log.d("POCO_DEBUG_INPUT", "Send button CLICKED!")
+                    if (!lastInputText.isNullOrBlank()) {
+                        pendingSentText = lastInputText
+                        pendingSentTextTime = System.currentTimeMillis()
+                        
+                        val fallbackChatName = if (currentChatName == "Unknown") getLastChatName() else currentChatName
+                        if (fallbackChatName != "Unknown") {
+                            val textToSave = lastInputText!!
+                            android.util.Log.d("POCO_DEBUG_SAVE", "DIRECT INSERT (From Click): Name='$fallbackChatName', Text='$textToSave', Dir=Outgoing")
+                            serviceScope.launch {
+                                repository.insertWhatsAppChat(
+                                    contactName = fallbackChatName,
+                                    messageText = textToSave,
+                                    timestamp = System.currentTimeMillis(),
+                                    direction = "Outgoing"
+                                )
+                            }
+                            // Clear lastInputText so the text-clear transition doesn't insert it again,
+                            // although TrackerRepository's Mutex deduplication would catch it anyway.
+                            lastInputText = null 
+                        } else {
+                            android.util.Log.d("POCO_DEBUG_SKIP", "Skipped direct click insert: fallbackChatName is Unknown")
+                        }
+                    }
+                }
+            }
+
+            var rootNode = rootInActiveWindow
+            if (rootNode == null) {
+                // Try to reconstruct the root node from the event source to bypass HyperOS null bug
+                var current = event.source
+                while (current?.parent != null) {
+                    current = current.parent
+                }
+                if (current != null) {
+                    rootNode = current
+                    android.util.Log.d("POCO_DEBUG_EVENT", "Recovered root node from event.source parent chain!")
+                } else {
+                    android.util.Log.d("POCO_DEBUG_SKIP", "Skipped: rootInActiveWindow AND event.source are null. Cannot traverse.")
+                    return
+                }
+            }
+
+            // Track input text continuously to capture sent messages reliably on POCO/HyperOS
+            // This detects when text transitions from something to empty/placeholder, indicating it was sent.
+            val inputNodes = rootNode.findAccessibilityNodeInfosByViewId("com.whatsapp:id/entry")
+            if (!inputNodes.isNullOrEmpty()) {
+                val text = inputNodes[0].text?.toString()
+                val isPlaceholder = text.isNullOrBlank() || text == "Message" || text.equals("Type a message", ignoreCase = true)
+                
+                if (text != lastInputText) {
+                    android.util.Log.d("POCO_DEBUG_INPUT", "Input changed. Text: '$text', isPlaceholder: $isPlaceholder, was: '$lastInputText'")
+                }
+                
+                if (!lastInputText.isNullOrBlank() && isPlaceholder) {
+                    pendingSentText = lastInputText
+                    pendingSentTextTime = System.currentTimeMillis()
+                    android.util.Log.d("POCO_DEBUG_INPUT", "Input box CLEARED! Likely sent. PendingSentText set to: '$pendingSentText'")
+                    
+                    val fallbackChatName = if (currentChatName == "Unknown") getLastChatName() else currentChatName
+                    
+                    // We DO NOT directly insert here anymore. 
+                    // Draft text changes / box clearing should only act as a helper signal 
+                    // for the screen extraction sweep, to avoid saving partial drafts.
+                    
+                    serviceScope.launch {
+                        kotlinx.coroutines.delay(1000)
+                        val delayedRoot = rootInActiveWindow
+                        if (delayedRoot != null && fallbackChatName != "Unknown") {
+                            android.util.Log.d("POCO_DEBUG_EVENT", "Executing forced manual extraction 1s after text clear...")
+                            extractMessagesFromScreen(delayedRoot)
+                        } else {
+                            android.util.Log.d("POCO_DEBUG_SKIP", "Skipped delayed sweep: root is null or chat name is Unknown")
+                        }
+                    }
+                }
+                
+                if (!isPlaceholder) {
+                    lastInputText = text
+                } else {
+                    lastInputText = null
+                }
+            }
 
             trackWhatsAppCall(rootNode)
 
             // Extract the contact/group name from the toolbar
-            val contactNameNode = findNodeById(rootNode, "com.whatsapp:id/conversation_contact_name")
+            var contactNameNode = findNodeById(rootNode, "com.whatsapp:id/conversation_contact_name")
+            var nameSource = "PrimaryNode"
+            if (contactNameNode == null) {
+                contactNameNode = findNodeById(rootNode, "com.whatsapp:id/title")
+                nameSource = "FallbackNode"
+            }
             if (contactNameNode != null && contactNameNode.text != null) {
                 currentChatName = contactNameNode.text.toString()
+                saveLastChatName(currentChatName)
+                android.util.Log.d("POCO_DEBUG_CONTEXT", "Contact name found: '$currentChatName'. Source: $nameSource")
+            } else {
+                val persistedName = getLastChatName()
+                if (persistedName != "Unknown") {
+                    currentChatName = persistedName
+                    android.util.Log.d("POCO_DEBUG_CONTEXT", "Contact node missing (keyboard open?). Using persisted memory: '$currentChatName'")
+                } else {
+                    android.util.Log.d("POCO_DEBUG_CONTEXT", "Contact node missing AND no persisted memory. currentChatName is Unknown.")
+                }
             }
 
             if (currentChatName != "Unknown") {
                 extractMessagesFromScreen(rootNode)
                 extractCallsFromChatScreen(rootNode)
+            } else {
+                android.util.Log.d("POCO_DEBUG_SKIP", "Skipped extraction: currentChatName is Unknown")
             }
         } catch (e: Exception) {
             android.util.Log.e("WhatsAppAccessibility", "Error in onAccessibilityEvent", e)
@@ -157,10 +292,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     val finalDuration = callDuration
                     val finalDirection = if (callDirection == "Unknown") "Incoming" else callDirection
                     
-                    val finalContact = if (finalDirection == "Outgoing") {
-                        "Me" 
+                    val finalContact = if (callContactName == "Unknown" || callContactName == "Me") {
+                        if (currentChatName != "Unknown") currentChatName else "WhatsApp Caller"
                     } else {
-                        if (callContactName == "Unknown") "WhatsApp Caller" else callContactName
+                        callContactName
                     }
                     
                     val finalSessionType = if (callSessionType == "Unknown") "Voice Call" else callSessionType
@@ -241,25 +376,30 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private fun extractMessagesFromScreen(rootNode: AccessibilityNodeInfo) {
         try {
             val messageNodes = rootNode.findAccessibilityNodeInfosByViewId("com.whatsapp:id/message_text")
-            if (messageNodes.isNullOrEmpty()) return
+            if (messageNodes.isNullOrEmpty()) {
+                android.util.Log.d("POCO_DEBUG_EXTRACT", "No message_text nodes found on screen.")
+                return
+            }
+            android.util.Log.d("POCO_DEBUG_EXTRACT", "Found ${messageNodes.size} candidate message bubbles on screen.")
 
             val isNewChat = !initializedChats.contains(currentChatName)
+            android.util.Log.d("POCO_DEBUG_EXTRACT", "isNewChat flag for $currentChatName = $isNewChat")
 
             var baseTimestamp = System.currentTimeMillis()
 
-            for (node in messageNodes) {
+            for ((index, node) in messageNodes.withIndex()) {
                 val text = node.text?.toString()
-                if (text.isNullOrBlank()) continue
+                if (text.isNullOrBlank()) {
+                    android.util.Log.d("POCO_DEBUG_SKIP", "Skipped bubble $index: text is empty/null")
+                    continue
+                }
                 
-                // Add 1 millisecond for each message so newer messages (at the bottom) get a strictly larger timestamp
                 val msgTimestamp = baseTimestamp++
                 
-                // Determine if the message is Outgoing by checking for the presence of the status icon (ticks)
-                // which are only present in outgoing messages. We check siblings or children of the parent.
                 var isOutgoing = false
                 var checkParent: AccessibilityNodeInfo? = node.parent
                 
-                for (i in 0..3) {
+                for (i in 0..5) {
                     if (checkParent == null) break
                     val statusNodes = checkParent.findAccessibilityNodeInfosByViewId("com.whatsapp:id/status")
                     if (!statusNodes.isNullOrEmpty()) {
@@ -269,21 +409,52 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     checkParent = checkParent.parent
                 }
                 
+                var boundsInfo = "none"
+                if (!isOutgoing) {
+                    val rect = android.graphics.Rect()
+                    node.getBoundsInScreen(rect)
+                    val rootRect = android.graphics.Rect()
+                    rootNode.getBoundsInScreen(rootRect)
+                    boundsInfo = "L:${rect.left}, W:${rootRect.width()}"
+                    
+                    if (rootRect.width() > 0 && rect.left > (rootRect.width() * 0.15f)) {
+                        isOutgoing = true
+                    }
+                }
+                
                 val direction = if (isOutgoing) "Outgoing" else "Incoming"
+                android.util.Log.d("POCO_DEBUG_EXTRACT", "Bubble $index => text: '${text.take(15)}...', dir: $direction, bounds: $boundsInfo")
                 
                 val hash = "$currentChatName|$text|$direction".hashCode()
                 if (processedMessages.contains(hash)) {
+                    android.util.Log.d("POCO_DEBUG_SKIP", "Skipped bubble $index: duplicate hash in processedMessages")
                     continue
                 }
-                processedMessages.add(hash)
                 
-                if (isNewChat) {
-                    continue // Skip saving old messages on first open
+                var isPendingMatch = false
+                if (isOutgoing && pendingSentText != null && text == pendingSentText) {
+                    isPendingMatch = true
+                    android.util.Log.d("POCO_DEBUG_EXTRACT", "Bubble $index matched pendingSentText!")
                 }
                 
+                processedMessages.add(hash)
+                val isLastNode = (index == messageNodes.size - 1)
+                
+                if (isNewChat && !isPendingMatch) {
+                    if (isOutgoing && isLastNode) {
+                        android.util.Log.d("POCO_DEBUG_EXTRACT", "Bypassing isNewChat skip for last outgoing message $index")
+                    } else {
+                        android.util.Log.d("POCO_DEBUG_SKIP", "Skipped bubble $index: isNewChat=true (old message)")
+                        continue 
+                    }
+                }
+                
+                if (isPendingMatch) {
+                    pendingSentText = null
+                }
+                
+                android.util.Log.d("POCO_DEBUG_SAVE", "ACCESSIBILITY INSERT => Name: '$currentChatName', Text: '${text.take(15)}...', Dir: $direction")
                 serviceScope.launch {
-                    // The TrackerDao checkWhatsAppChatExistsLoose will prevent duplicated inserts 
-                    // within a 1-hour window.
                     repository.insertWhatsAppChat(
                         contactName = currentChatName,
                         messageText = text,
@@ -295,9 +466,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             
             if (isNewChat) {
                 initializedChats.add(currentChatName)
+                android.util.Log.d("POCO_DEBUG_EXTRACT", "Added $currentChatName to initializedChats.")
             }
         } catch (e: Exception) {
-            android.util.Log.e("WhatsAppAccessibility", "Error in extractMessagesFromScreen", e)
+            android.util.Log.e("POCO_DEBUG_EXTRACT", "Exception in extractMessagesFromScreen", e)
         }
     }
 
@@ -341,7 +513,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 node.getBoundsInScreen(rect)
                 val isOutgoing = rect.left > screenCenter
                 val direction = if (isOutgoing) "Outgoing" else "Incoming"
-                val contactName = if (isOutgoing) "Me" else currentChatName
+                val contactName = currentChatName
                 
                 var durationStr = "00:00"
                 var bubbleParent = node.parent
@@ -423,7 +595,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        android.util.Log.d("WhatsAppAccessibility", "onInterrupt called")
+        android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service interrupted!")
     }
     
     override fun onDestroy() {

@@ -152,7 +152,7 @@ fun PermissionsScreen(onAllPermissionsGranted: (Int, Intent) -> Unit) {
             Button(onClick = {
                 onAllPermissionsGranted(Activity.RESULT_CANCELED, Intent())
             }, modifier = Modifier.fillMaxWidth()) {
-                Text("Continue to Dashboard")
+                Text("Start Tracking")
             }
             
             /* Commented out pending manager approval

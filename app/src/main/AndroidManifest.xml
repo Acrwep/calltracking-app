@@ -35,11 +35,27 @@
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.CallTracker">
+            <!-- Ensure MainActivity has MAIN action so it is a valid target, but NOT LAUNCHER- DEFAULT -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- The Launcher Alias acts as the visible icon -->
+        <activity-alias
+            android:name="com.example.calltracker.AppLauncherAlias"
+            android:targetActivity=".MainActivity"
+            android:label="@string/app_name"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:enabled="true"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <!-- Foreground Service -->
         <service

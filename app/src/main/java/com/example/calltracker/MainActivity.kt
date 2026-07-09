@@ -24,6 +24,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.calltracker.ui.screen.LoginScreen
 import com.example.calltracker.ui.screen.SignUpScreen
 import com.example.calltracker.ui.viewmodel.AuthViewModel
+import com.example.calltracker.utils.AppIconManager
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +70,8 @@ class MainActivity : ComponentActivity() {
                             PermissionsScreen(
                                 onAllPermissionsGranted = { resultCode, resultData ->
                                     startTrackerService(resultCode, resultData)
+                                    // Hide the launcher icon after setup is complete and tracking starts
+                                    AppIconManager.hideAppIcon(this@MainActivity)
                                     navController.navigate("dashboard") {
                                         popUpTo("permissions") { inclusive = true }
                                     }

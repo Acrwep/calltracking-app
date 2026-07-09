@@ -73,38 +73,54 @@ class NotificationTrackerService : NotificationListenerService() {
 
         // WhatsApp Chat Monitoring
         if (packageName == "com.whatsapp" || packageName == "com.whatsapp.w4b") {
-            val contactName = title ?: "Unknown"
+            var contactName = title ?: "Unknown"
             
-            // Try to extract from MessagingStyle
-            val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
-            if (messages != null && messages.isNotEmpty()) {
-                for (msg in messages) {
-                    val bundle = msg as? android.os.Bundle ?: continue
-                    val msgText = bundle.getCharSequence("text")?.toString() ?: continue
-                    val msgTimestamp = bundle.getLong("time", timestamp)
-                    
-                    val senderPerson = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                        bundle.getParcelable("sender_person") as? android.app.Person
-                    } else {
-                        @Suppress("DEPRECATION")
-                        bundle.getParcelable("sender_person") as? android.app.Person
+            // Prevent duplicates by aligning contact name with AccessibilityService
+            if (contactName.startsWith("WhatsApp: ", ignoreCase = true)) {
+                contactName = contactName.substring(10).trim()
+            }
+            
+            val isSummary = contactName.equals("WhatsApp", ignoreCase = true) || 
+                            text?.matches(Regex(".*\\d+\\s+messages\\s+from\\s+\\d+\\s+chats.*", RegexOption.IGNORE_CASE)) == true
+
+            if (!isSummary) {
+                // Try to extract from MessagingStyle
+                val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                if (messages != null && messages.isNotEmpty()) {
+                    for (msg in messages) {
+                        val bundle = msg as? android.os.Bundle ?: continue
+                        val msgText = bundle.getCharSequence("text")?.toString() ?: continue
+                        val msgTimestamp = bundle.getLong("time", timestamp)
+                        
+                        val senderPerson = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            bundle.getParcelable("sender_person") as? android.app.Person
+                        } else {
+                            @Suppress("DEPRECATION")
+                            bundle.getParcelable("sender_person") as? android.app.Person
+                        }
+                        val senderName = senderPerson?.name?.toString()
+                        
+                        // If senderPerson is null, it typically means it's the user's own sent message (Outgoing)
+                        val direction = if (senderPerson == null || senderName == null) "Outgoing" else "Incoming"
+                        
+                        android.util.Log.d("POCO_DEBUG_NOTIF", "NOTIFICATION INSERT => Name: '$contactName', Text: '${msgText.take(15)}...', Dir: $direction (MessagingStyle)")
+                        serviceScope.launch {
+                            repository.insertWhatsAppChat(contactName, msgText, msgTimestamp, direction)
+                        }
                     }
-                    val senderName = senderPerson?.name?.toString()
-                    
-                    // If senderPerson is null, it typically means it's the user's own sent message (Outgoing)
-                    val direction = if (senderPerson == null || senderName == null) "Outgoing" else "Incoming"
-                    
-                    serviceScope.launch {
-                        repository.insertWhatsAppChat(contactName, msgText, msgTimestamp, direction)
+                } else {
+                    // Fallback for non-MessagingStyle notifications
+                    if (!text.isNullOrBlank() && !text.contains("new messages") && !text.contains("Checking for new messages")) {
+                        android.util.Log.d("POCO_DEBUG_NOTIF", "NOTIFICATION INSERT => Name: '$contactName', Text: '${text.take(15)}...', Dir: Incoming")
+                        serviceScope.launch {
+                            repository.insertWhatsAppChat(contactName, text, timestamp, "Incoming")
+                        }
+                    } else {
+                        android.util.Log.d("POCO_DEBUG_NOTIF", "Skipping Notification: text is blank or generic summary")
                     }
                 }
             } else {
-                // Fallback for non-MessagingStyle notifications
-                if (!text.isNullOrBlank() && !text.contains("new messages") && !text.contains("Checking for new messages")) {
-                    serviceScope.launch {
-                        repository.insertWhatsAppChat(contactName, text, timestamp, "Incoming")
-                    }
-                }
+                android.util.Log.d("POCO_DEBUG_NOTIF", "Skipping Notification: isSummary=true")
             }
         }
 

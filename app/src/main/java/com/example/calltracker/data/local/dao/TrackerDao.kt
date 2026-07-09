@@ -136,8 +136,8 @@ interface TrackerDao {
     @Query("SELECT * FROM whatsapp_calls ORDER BY timestamp DESC")
     fun getAllWhatsAppCalls(): Flow<List<com.example.calltracker.data.local.entity.WhatsAppCallEntity>>
 
-    @Query("SELECT COUNT(*) FROM whatsapp_calls WHERE contactName = :contactName AND duration = :duration AND timestamp > :timestamp - 3600000")
-    fun checkWhatsAppCallExistsLoose(timestamp: Long, contactName: String, duration: String): Int
+    @Query("SELECT COUNT(*) FROM whatsapp_calls WHERE contactName = :contactName AND duration = :duration AND direction = :direction")
+    fun checkWhatsAppCallExistsLoose(contactName: String, duration: String, direction: String): Int
 
     @Query("SELECT * FROM whatsapp_calls WHERE isSynced = 0 ORDER BY timestamp DESC")
     fun getUnsyncedWhatsAppCalls(): List<com.example.calltracker.data.local.entity.WhatsAppCallEntity>

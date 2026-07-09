@@ -14,8 +14,12 @@ import java.io.File
 import okhttp3.MediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class TrackerRepository(private val context: Context) {
+
+    private val chatMutex = Mutex()
 
     private val dao = AppDatabase.getDatabase(context).trackerDao()
     private val api = RetrofitClient.apiService
@@ -158,23 +162,31 @@ class TrackerRepository(private val context: Context) {
     }
 
     suspend fun insertWhatsAppChat(contactName: String, messageText: String, timestamp: Long, direction: String) = withContext(Dispatchers.IO) {
-        if (dao.checkWhatsAppChatExistsLoose(timestamp, contactName, messageText) == 0) {
-            val entity = com.example.calltracker.data.local.entity.WhatsAppChatEntity(
-                packageName = "com.whatsapp",
-                contactName = contactName,
-                messageText = messageText,
-                timestamp = timestamp,
-                direction = direction,
-                status = "Active",
-                isSynced = false
-            )
-            dao.insertWhatsAppChat(entity)
-            syncWhatsAppChatsToApi()
+        android.util.Log.d("POCO_DEBUG_DB", "Acquiring Mutex for: Name='$contactName', Text='${messageText.take(15)}...', Dir=$direction, Time=$timestamp")
+        chatMutex.withLock {
+            val existsCount = dao.checkWhatsAppChatExistsLoose(timestamp, contactName, messageText)
+            android.util.Log.d("POCO_DEBUG_DB", "Dedupe check returned $existsCount for: Name='$contactName', Text='${messageText.take(15)}...'")
+            if (existsCount == 0) {
+                val entity = com.example.calltracker.data.local.entity.WhatsAppChatEntity(
+                    packageName = "com.whatsapp",
+                    contactName = contactName,
+                    messageText = messageText,
+                    timestamp = timestamp,
+                    direction = direction,
+                    status = "Active",
+                    isSynced = false
+                )
+                dao.insertWhatsAppChat(entity)
+                android.util.Log.d("POCO_DEBUG_DB", "SUCCESS: Inserted into DB -> Name='$contactName', Text='${messageText.take(15)}...', Dir=$direction")
+                syncWhatsAppChatsToApi()
+            } else {
+                android.util.Log.d("POCO_DEBUG_DB", "REJECTED: Duplicate message blocked -> Name='$contactName', Text='${messageText.take(15)}...'")
+            }
         }
     }
 
     suspend fun insertWhatsAppCall(contactName: String, number: String, direction: String, sessionType: String, duration: String, timestamp: Long) = withContext(Dispatchers.IO) {
-        if (dao.checkWhatsAppCallExistsLoose(timestamp, contactName, duration) == 0) {
+        if (dao.checkWhatsAppCallExistsLoose(contactName, duration, direction) == 0) {
             val entity = com.example.calltracker.data.local.entity.WhatsAppCallEntity(
                 contactName = contactName,
                 number = number,
