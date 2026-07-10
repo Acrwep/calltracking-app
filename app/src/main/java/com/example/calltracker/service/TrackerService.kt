@@ -21,6 +21,11 @@ import kotlinx.coroutines.launch
 
 class TrackerService : Service() {
 
+    companion object {
+        @Volatile
+        var isRunning = false
+    }
+
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
     private lateinit var repository: TrackerRepository
@@ -56,6 +61,7 @@ class TrackerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         repository = TrackerRepository(this)
         createNotificationChannel()
         
@@ -123,8 +129,12 @@ class TrackerService : Service() {
             android.util.Log.e("TrackerService", "Error starting foreground service", e)
         }
 
-        startPeriodicSync()
-        monitorForegroundApps()
+        try {
+            startPeriodicSync()
+            monitorForegroundApps()
+        } catch (e: Exception) {
+            android.util.Log.e("TrackerService", "Error in background jobs", e)
+        }
 
         return START_STICKY
     }
@@ -200,6 +210,7 @@ class TrackerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         try {
             unregisterReceiver(phoneStateReceiver)
         } catch (e: IllegalArgumentException) {

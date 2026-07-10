@@ -120,8 +120,8 @@ interface TrackerDao {
     @Query("SELECT COUNT(*) FROM whatsapp_chats WHERE timestamp = :timestamp AND contactName = :contactName AND messageText = :messageText")
     fun checkWhatsAppChatExists(timestamp: Long, contactName: String, messageText: String): Int
 
-    @Query("SELECT COUNT(*) FROM whatsapp_chats WHERE contactName = :contactName AND messageText = :messageText AND timestamp > :timestamp - 3600000")
-    fun checkWhatsAppChatExistsLoose(timestamp: Long, contactName: String, messageText: String): Int
+    @Query("SELECT COUNT(*) FROM whatsapp_chats WHERE contactName = :contactName AND messageText = :messageText AND direction = :direction AND abs(timestamp - :timestamp) BETWEEN 50 AND 10000")
+    fun checkWhatsAppChatExistsLoose(timestamp: Long, contactName: String, messageText: String, direction: String): Int
 
     @Query("SELECT * FROM whatsapp_chats WHERE isSynced = 0 ORDER BY timestamp DESC")
     fun getUnsyncedWhatsAppChats(): List<WhatsAppChatEntity>

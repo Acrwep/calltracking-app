@@ -386,6 +386,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             android.util.Log.d("POCO_DEBUG_EXTRACT", "isNewChat flag for $currentChatName = $isNewChat")
 
             var baseTimestamp = System.currentTimeMillis()
+            val occurrences = mutableMapOf<String, Int>()
 
             for ((index, node) in messageNodes.withIndex()) {
                 val text = node.text?.toString()
@@ -397,35 +398,29 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 val msgTimestamp = baseTimestamp++
                 
                 var isOutgoing = false
-                var checkParent: AccessibilityNodeInfo? = node.parent
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val rootRect = android.graphics.Rect()
+                rootNode.getBoundsInScreen(rootRect)
                 
-                for (i in 0..5) {
-                    if (checkParent == null) break
-                    val statusNodes = checkParent.findAccessibilityNodeInfosByViewId("com.whatsapp:id/status")
-                    if (!statusNodes.isNullOrEmpty()) {
-                        isOutgoing = true
-                        break
-                    }
-                    checkParent = checkParent.parent
+                val screenCenter = rootRect.width() / 2
+                val bubbleCenter = rect.centerX()
+                
+                // WhatsApp chats always show user (outgoing) messages on the right, and friend (incoming) on the left
+                if (rootRect.width() > 0 && bubbleCenter > screenCenter) {
+                    isOutgoing = true
                 }
                 
-                var boundsInfo = "none"
-                if (!isOutgoing) {
-                    val rect = android.graphics.Rect()
-                    node.getBoundsInScreen(rect)
-                    val rootRect = android.graphics.Rect()
-                    rootNode.getBoundsInScreen(rootRect)
-                    boundsInfo = "L:${rect.left}, W:${rootRect.width()}"
-                    
-                    if (rootRect.width() > 0 && rect.left > (rootRect.width() * 0.15f)) {
-                        isOutgoing = true
-                    }
-                }
+                val boundsInfo = "L:${rect.left}, R:${rect.right}, C:${bubbleCenter}, W:${rootRect.width()}"
                 
                 val direction = if (isOutgoing) "Outgoing" else "Incoming"
                 android.util.Log.d("POCO_DEBUG_EXTRACT", "Bubble $index => text: '${text.take(15)}...', dir: $direction, bounds: $boundsInfo")
                 
-                val hash = "$currentChatName|$text|$direction".hashCode()
+                val baseHash = "$currentChatName|$text|$direction"
+                val count = occurrences.getOrDefault(baseHash, 0) + 1
+                occurrences[baseHash] = count
+                
+                val hash = "$baseHash|$count".hashCode()
                 if (processedMessages.contains(hash)) {
                     android.util.Log.d("POCO_DEBUG_SKIP", "Skipped bubble $index: duplicate hash in processedMessages")
                     continue

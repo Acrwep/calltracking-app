@@ -164,7 +164,7 @@ class TrackerRepository(private val context: Context) {
     suspend fun insertWhatsAppChat(contactName: String, messageText: String, timestamp: Long, direction: String) = withContext(Dispatchers.IO) {
         android.util.Log.d("POCO_DEBUG_DB", "Acquiring Mutex for: Name='$contactName', Text='${messageText.take(15)}...', Dir=$direction, Time=$timestamp")
         chatMutex.withLock {
-            val existsCount = dao.checkWhatsAppChatExistsLoose(timestamp, contactName, messageText)
+            val existsCount = dao.checkWhatsAppChatExistsLoose(timestamp, contactName, messageText, direction)
             android.util.Log.d("POCO_DEBUG_DB", "Dedupe check returned $existsCount for: Name='$contactName', Text='${messageText.take(15)}...'")
             if (existsCount == 0) {
                 val entity = com.example.calltracker.data.local.entity.WhatsAppChatEntity(

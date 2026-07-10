@@ -18,6 +18,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:name=".CallTrackerApplication"
@@ -38,12 +39,12 @@
             <!-- Ensure MainActivity has MAIN action so it is a valid target, but NOT LAUNCHER- DEFAULT -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
         <!-- The Launcher Alias acts as the visible icon -->
-        <activity-alias
+        <!-- <activity-alias
             android:name="com.example.calltracker.AppLauncherAlias"
             android:targetActivity=".MainActivity"
             android:label="@string/app_name"
@@ -55,13 +56,17 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity-alias>
+        </activity-alias> -->
 
         <!-- Foreground Service -->
         <service
             android:name=".service.TrackerService"
             android:exported="false"
-            android:foregroundServiceType="microphone|dataSync|mediaProjection" />
+            android:foregroundServiceType="microphone|dataSync|mediaProjection|specialUse">
+            <property
+                android:name="android.app.property.SPECIAL_USE_FGS_SUBTYPE"
+                android:value="call_and_message_monitoring" />
+        </service>
 
         <!-- Notification Listener Service -->
         <service

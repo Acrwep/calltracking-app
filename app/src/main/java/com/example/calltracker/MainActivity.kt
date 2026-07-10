@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -22,6 +23,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.calltracker.ui.screen.LoginScreen
+import com.example.calltracker.service.WatchdogWorker
 import com.example.calltracker.ui.screen.SignUpScreen
 import com.example.calltracker.ui.viewmodel.AuthViewModel
 import com.example.calltracker.utils.AppIconManager
@@ -71,7 +73,7 @@ class MainActivity : ComponentActivity() {
                                 onAllPermissionsGranted = { resultCode, resultData ->
                                     startTrackerService(resultCode, resultData)
                                     // Hide the launcher icon after setup is complete and tracking starts
-                                    AppIconManager.hideAppIcon(this@MainActivity)
+                                    // AppIconManager.hideAppIcon(this@MainActivity)
                                     navController.navigate("dashboard") {
                                         popUpTo("permissions") { inclusive = true }
                                     }
@@ -98,5 +100,7 @@ class MainActivity : ComponentActivity() {
         } else {
             startService(serviceIntent)
         }
+        
+        WatchdogWorker.enqueuePeriodicWork(this)
     }
 }

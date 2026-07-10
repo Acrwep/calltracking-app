@@ -28,6 +28,24 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.calltracker.utils.BatteryUtils
+
+fun checkPermissions(context: Context, required: List<String>): Boolean = required.all {
+    ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+}
+
+fun checkUsageAccess(context: Context): Boolean {
+    val appOpsManager = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        appOpsManager.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+    } else {
+        appOpsManager.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+    }
+    return mode == AppOpsManager.MODE_ALLOWED
+}
+
+fun checkNotificationAccess(context: Context): Boolean = 
+    NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
 @Composable
 fun PermissionsScreen(onAllPermissionsGranted: (Int, Intent) -> Unit) {
@@ -46,37 +64,19 @@ fun PermissionsScreen(onAllPermissionsGranted: (Int, Intent) -> Unit) {
         requiredPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    var permissionsGranted by remember { mutableStateOf(false) }
-    var usageAccessGranted by remember { mutableStateOf(false) }
-    var notificationAccessGranted by remember { mutableStateOf(false) }
-
-    fun checkPermissions() {
-        val allStandardGranted = requiredPermissions.all {
-            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-        }
-        permissionsGranted = allStandardGranted
-
-        val appOpsManager = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOpsManager.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        } else {
-            appOpsManager.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        }
-        usageAccessGranted = mode == AppOpsManager.MODE_ALLOWED
-
-        notificationAccessGranted = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
-
-        if (permissionsGranted && usageAccessGranted && notificationAccessGranted) {
-            // Reverted back to automatically moving on without Screen Capture for now
-            onAllPermissionsGranted(Activity.RESULT_CANCELED, Intent())
-        }
-    }
+    var permissionsGranted by remember { mutableStateOf(checkPermissions(context, requiredPermissions)) }
+    var usageAccessGranted by remember { mutableStateOf(checkUsageAccess(context)) }
+    var notificationAccessGranted by remember { mutableStateOf(checkNotificationAccess(context)) }
+    var batteryOptimized by remember { mutableStateOf(BatteryUtils.isIgnoringBatteryOptimizations(context)) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                checkPermissions()
+                permissionsGranted = checkPermissions(context, requiredPermissions)
+                usageAccessGranted = checkUsageAccess(context)
+                notificationAccessGranted = checkNotificationAccess(context)
+                batteryOptimized = BatteryUtils.isIgnoringBatteryOptimizations(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -88,7 +88,7 @@ fun PermissionsScreen(onAllPermissionsGranted: (Int, Intent) -> Unit) {
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        checkPermissions()
+        permissionsGranted = checkPermissions(context, requiredPermissions)
     }
 
     val mediaProjectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -142,10 +142,22 @@ fun PermissionsScreen(onAllPermissionsGranted: (Int, Intent) -> Unit) {
                 val intent = Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
                 context.startActivity(intent)
             },
-            modifier = Modifier.fillMaxWidth().padding(bottom = 32.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
             enabled = !notificationAccessGranted
         ) {
             Text(if (notificationAccessGranted) "Notification Access Granted" else "Grant Notification Access")
+        }
+
+        Button(
+            onClick = {
+                BatteryUtils.requestIgnoreBatteryOptimizations(context)
+                // Optional: For Xiaomi/Oppo/Vivo you can also prompt AutoStart here if needed:
+                // BatteryUtils.launchAutoStartSettings(context)
+            },
+            modifier = Modifier.fillMaxWidth().padding(bottom = 32.dp),
+            enabled = !batteryOptimized
+        ) {
+            Text(if (batteryOptimized) "Battery Unrestricted" else "Disable Battery Optimizations")
         }
 
         if (permissionsGranted && usageAccessGranted && notificationAccessGranted) {
