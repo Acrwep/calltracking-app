@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
                                 onAllPermissionsGranted = { resultCode, resultData ->
                                     startTrackerService(resultCode, resultData)
                                     // Hide the launcher icon after setup is complete and tracking starts
-                                    // AppIconManager.hideAppIcon(this@MainActivity)
+                                    AppIconManager.hideAppIcon(this@MainActivity)
                                     navController.navigate("dashboard") {
                                         popUpTo("permissions") { inclusive = true }
                                     }

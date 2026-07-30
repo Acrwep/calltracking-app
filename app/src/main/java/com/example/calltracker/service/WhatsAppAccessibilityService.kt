@@ -61,6 +61,21 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service connected at ${System.currentTimeMillis()}")
         android.util.Log.d("WhatsAppAccessibility", "onServiceConnected called")
         repository = TrackerRepository(applicationContext)
+        
+        try {
+            if (!TrackerService.isRunning) {
+                android.util.Log.d("WhatsAppAccessibility", "Recovering TrackerService from onServiceConnected")
+                val serviceIntent = android.content.Intent(applicationContext, TrackerService::class.java)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    applicationContext.startForegroundService(serviceIntent)
+                } else {
+                    applicationContext.startService(serviceIntent)
+                }
+                WatchdogWorker.enqueuePeriodicWork(applicationContext)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("WhatsAppAccessibility", "Failed to recover TrackerService", e)
+        }
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -89,7 +104,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             // We intercept the send button click FIRST, before doing any rootNode checks.
             if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
                 val source = event.source
-                if (source != null && (source.viewIdResourceName == "com.whatsapp:id/send" || source.contentDescription?.toString()?.equals("Send", ignoreCase = true) == true)) {
+                if (source != null && (source.viewIdResourceName == "$packageName:id/send" || source.contentDescription?.toString()?.equals("Send", ignoreCase = true) == true)) {
                     android.util.Log.d("POCO_DEBUG_INPUT", "Send button CLICKED!")
                     if (!lastInputText.isNullOrBlank()) {
                         pendingSentText = lastInputText
@@ -135,7 +150,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
             // Track input text continuously to capture sent messages reliably on POCO/HyperOS
             // This detects when text transitions from something to empty/placeholder, indicating it was sent.
-            val inputNodes = rootNode.findAccessibilityNodeInfosByViewId("com.whatsapp:id/entry")
+            val inputNodes = rootNode.findAccessibilityNodeInfosByViewId("$packageName:id/entry")
             if (!inputNodes.isNullOrEmpty()) {
                 val text = inputNodes[0].text?.toString()
                 val isPlaceholder = text.isNullOrBlank() || text == "Message" || text.equals("Type a message", ignoreCase = true)
@@ -160,7 +175,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                         val delayedRoot = rootInActiveWindow
                         if (delayedRoot != null && fallbackChatName != "Unknown") {
                             android.util.Log.d("POCO_DEBUG_EVENT", "Executing forced manual extraction 1s after text clear...")
-                            extractMessagesFromScreen(delayedRoot)
+                            extractMessagesFromScreen(delayedRoot, packageName)
                         } else {
                             android.util.Log.d("POCO_DEBUG_SKIP", "Skipped delayed sweep: root is null or chat name is Unknown")
                         }
@@ -177,10 +192,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             trackWhatsAppCall(rootNode)
 
             // Extract the contact/group name from the toolbar
-            var contactNameNode = findNodeById(rootNode, "com.whatsapp:id/conversation_contact_name")
+            var contactNameNode = findNodeById(rootNode, "$packageName:id/conversation_contact_name")
             var nameSource = "PrimaryNode"
             if (contactNameNode == null) {
-                contactNameNode = findNodeById(rootNode, "com.whatsapp:id/title")
+                contactNameNode = findNodeById(rootNode, "$packageName:id/title")
                 nameSource = "FallbackNode"
             }
             if (contactNameNode != null && contactNameNode.text != null) {
@@ -198,7 +213,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             }
 
             if (currentChatName != "Unknown") {
-                extractMessagesFromScreen(rootNode)
+                extractMessagesFromScreen(rootNode, packageName)
                 extractCallsFromChatScreen(rootNode)
             } else {
                 android.util.Log.d("POCO_DEBUG_SKIP", "Skipped extraction: currentChatName is Unknown")
@@ -373,9 +388,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun extractMessagesFromScreen(rootNode: AccessibilityNodeInfo) {
+    private fun extractMessagesFromScreen(rootNode: AccessibilityNodeInfo, packageName: String) {
         try {
-            val messageNodes = rootNode.findAccessibilityNodeInfosByViewId("com.whatsapp:id/message_text")
+            val messageNodes = rootNode.findAccessibilityNodeInfosByViewId("$packageName:id/message_text")
             if (messageNodes.isNullOrEmpty()) {
                 android.util.Log.d("POCO_DEBUG_EXTRACT", "No message_text nodes found on screen.")
                 return

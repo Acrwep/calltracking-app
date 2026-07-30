@@ -36,6 +36,21 @@ class NotificationTrackerService : NotificationListenerService() {
         android.util.Log.d("NotificationTracker", "onListenerConnected called")
         // We intentionally do not process activeNotifications here to avoid 
         // inserting old notifications that were already present before the app started.
+        
+        try {
+            if (!TrackerService.isRunning) {
+                android.util.Log.d("NotificationTracker", "Recovering TrackerService from onListenerConnected")
+                val serviceIntent = android.content.Intent(applicationContext, TrackerService::class.java)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    applicationContext.startForegroundService(serviceIntent)
+                } else {
+                    applicationContext.startService(serviceIntent)
+                }
+                WatchdogWorker.enqueuePeriodicWork(applicationContext)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("NotificationTracker", "Failed to recover TrackerService", e)
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
