@@ -19,7 +19,20 @@ import kotlinx.coroutines.sync.withLock
 
 class TrackerRepository(private val context: Context) {
 
-    private val chatMutex = Mutex()
+    companion object {
+        // Process-wide mutexes shared across TrackerService, ViewModel, Receivers, and OfflineSyncWorker
+        // to prevent duplicate local inserts and concurrent duplicate API uploads.
+        private val chatMutex = Mutex()
+        private val callLogLocalMutex = Mutex()
+        private val smsLocalMutex = Mutex()
+        private val callSyncMutex = Mutex()
+        private val smsSyncMutex = Mutex()
+        private val whatsAppChatSyncMutex = Mutex()
+        private val whatsAppCallSyncMutex = Mutex()
+        private val appUsageSyncMutex = Mutex()
+    }
+
+    private val syncCoordinator = OfflineSyncCoordinator()
 
     private val dao = AppDatabase.getDatabase(context).trackerDao()
     private val api = RetrofitClient.apiService
@@ -42,35 +55,43 @@ class TrackerRepository(private val context: Context) {
     val allWhatsAppChats = dao.getAllWhatsAppChats()
     val allWhatsAppCalls = dao.getAllWhatsAppCalls()
 
-    init {
-        // Clear all unsynced app usage when the repository is initialized (app re-run)
-        // This ensures only new app usages generated during this session are sent to the API.
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-            dao.clearAllUnsyncedAppUsage()
+    suspend fun hasPendingUnsyncedData(): Boolean = withContext(Dispatchers.IO) {
+        dao.countPendingUnsyncedRecords() > 0
+    }
+
+    suspend fun syncCallLogsToLocal(): Int = withContext(Dispatchers.IO) {
+        callLogLocalMutex.withLock {
+            val logs = callLogTracker.getRecentCallLogs()
+            var insertedCount = 0
+            logs.forEach {
+                if (dao.checkCallLogExists(it.timestamp, it.phoneNumber) == 0) {
+                    dao.insertCallLog(it.copy(isSynced = false))
+                    insertedCount++
+                }
+            }
+            insertedCount
         }
     }
 
-    suspend fun syncCallLogsToLocal() = withContext(Dispatchers.IO) {
-        val logs = callLogTracker.getRecentCallLogs()
-        logs.forEach { 
-            if (dao.checkCallLogExists(it.timestamp, it.phoneNumber) == 0) {
-                dao.insertCallLog(it) 
+    suspend fun syncSmsLogsToLocal(): Int = withContext(Dispatchers.IO) {
+        smsLocalMutex.withLock {
+            val logs = smsTracker.getRecentSms()
+            var insertedCount = 0
+            logs.forEach {
+                if (dao.checkSmsExists(it.timestamp, it.senderNumber) == 0) {
+                    dao.insertSmsLog(it.copy(isSynced = false))
+                    insertedCount++
+                }
             }
-        }
-    }
-
-    suspend fun syncSmsLogsToLocal() = withContext(Dispatchers.IO) {
-        val logs = smsTracker.getRecentSms()
-        logs.forEach { 
-            if (dao.checkSmsExists(it.timestamp, it.senderNumber) == 0) {
-                dao.insertSmsLog(it) 
-            }
+            insertedCount
         }
     }
     
     suspend fun insertSmsDirectly(sms: SmsEntity) = withContext(Dispatchers.IO) {
-        if (dao.checkSmsExists(sms.timestamp, sms.senderNumber) == 0) {
-            dao.insertSmsLog(sms)
+        smsLocalMutex.withLock {
+            if (dao.checkSmsExists(sms.timestamp, sms.senderNumber) == 0) {
+                dao.insertSmsLog(sms.copy(isSynced = false))
+            }
         }
     }
 
@@ -128,24 +149,21 @@ class TrackerRepository(private val context: Context) {
     }
     
     private suspend fun syncSingleAppUsageToApi(usage: AppUsageEntity) = withContext(Dispatchers.IO) {
-        try {
-            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId ?: return@withContext
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-            
-            val request = com.example.calltracker.data.remote.AddAppUsageRequest(
-                userId = userId,
-                packageName = usage.packageName,
-                appName = usage.appName,
-                usageDuration = usage.usageDurationMillis / 1000,
-                datePeriode = sdf.format(java.util.Date(usage.timestamp))
-            )
-            
-            val response = api.addAppUsage(request)
-            if (response.isSuccessful) {
-                dao.updateAppUsage(listOf(usage.copy(isSynced = true)))
+        appUsageSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+            if (userId == null) {
+                com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
+                return@withContext
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+            val result = syncCoordinator.syncPendingAppUsage(
+                userId = userId,
+                fetchUnsynced = { listOf(usage) },
+                upload = { request -> api.addAppUsage(request) },
+                markSynced = { syncedUsage -> dao.updateAppUsage(listOf(syncedUsage)) }
+            )
+            if (result.hasFailures) {
+                com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
+            }
         }
     }
 
@@ -218,136 +236,94 @@ class TrackerRepository(private val context: Context) {
         }
     }
 
-    // Remote Sync
-    private var lastSyncedCallLogTimestamp: Long = 0
+    // Remote Sync (Offline-First)
 
-    suspend fun syncLatestCallLogToApi() = withContext(Dispatchers.IO) {
-        try {
-            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId ?: return@withContext
-            
-            // Get the most recent call log from the device
-            val recentLogs = callLogTracker.getRecentCallLogs()
-            if (recentLogs.isEmpty()) return@withContext
-            
-            val latestLog = recentLogs.first() // Assuming ORDER BY DATE DESC
-            
-            // Prevent duplicate submission
-            if (latestLog.timestamp <= lastSyncedCallLogTimestamp) return@withContext
-            lastSyncedCallLogTimestamp = latestLog.timestamp
+    /**
+     * Persists any new SIM call logs into Room immediately (works offline),
+     * then attempts to upload all unsynced call logs to `api/add-logs`.
+     * If offline or any upload fails, schedules [com.example.calltracker.service.OfflineSyncWorker].
+     */
+    suspend fun syncLatestCallLogToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        // 1. Always save locally first so calls are never lost and appear in UI immediately
+        syncCallLogsToLocal()
 
-            // Format date string as requested: "2026-06-08 11:30:00"
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-            val callTimeStr = sdf.format(java.util.Date(latestLog.timestamp))
+        // 2. Attempt remote sync of all pending call logs
+        val result = syncUnsyncedCallLogsToApi()
+        if (result.hasFailures) {
+            com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
+        }
+        result
+    }
 
-            // Map "Incoming" to "INCOMING" etc.
-            val typeStr = latestLog.callType.uppercase()
+    suspend fun syncUnsyncedCallLogsToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        callSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+                ?: return@withLock SyncBatchResult()
 
-            val request = com.example.calltracker.data.remote.AddCallLogRequest(
+            val result = syncCoordinator.syncPendingCallLogs(
                 userId = userId,
-                contactName = latestLog.contactName ?: "",
-                phoneNumber = latestLog.phoneNumber,
-                callType = typeStr,
-                callTime = callTimeStr,
-                duration = latestLog.durationSeconds,
-                sourceApp = null
+                fetchUnsynced = { dao.getUnsyncedCallLogs() },
+                upload = { request -> api.addCallLog(request) },
+                markSynced = { syncedLog -> dao.updateCallLogs(listOf(syncedLog)) }
             )
-
-            val response = api.addCallLog(request)
-            if (!response.isSuccessful) {
-                android.util.Log.e("TrackerRepository", "Failed to add call log to API: ${response.code()}")
-            } else {
-                android.util.Log.d("TrackerRepository", "Successfully added call log to API")
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            android.util.Log.e("TrackerRepository", "Error adding call log: ${e.message}")
+            android.util.Log.d(
+                "TrackerRepository",
+                "Call logs sync complete: synced=${result.syncedCount}, failed=${result.failedCount}"
+            )
+            result
         }
     }
 
-    suspend fun syncLatestSmsToApi() = withContext(Dispatchers.IO) {
-        try {
-            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId ?: return@withContext
+    suspend fun syncLatestSmsToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        val result = syncUnsyncedSmsToApi()
+        if (result.hasFailures) {
+            com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
+        }
+        result
+    }
 
-            // Fetch up to 10 unsynced SMS logs, prioritizing the newest ones
-            // Only fetch from the last 5 minutes to prevent old backlog messages from being sent
-            val fiveMinutesAgo = System.currentTimeMillis() - (5 * 60 * 1000)
-            val unsyncedLogs = dao.getUnsyncedSmsLogsSince(fiveMinutesAgo).take(10)
-            if (unsyncedLogs.isEmpty()) return@withContext
+    suspend fun syncUnsyncedSmsToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        smsSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+                ?: return@withLock SyncBatchResult()
 
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+            val result = syncCoordinator.syncPendingSmsLogs(
+                userId = userId,
+                fetchUnsynced = { dao.getUnsyncedSmsLogs() },
+                upload = { request -> api.addMessage(request) },
+                markSynced = { syncedSms -> dao.updateSmsLogs(listOf(syncedSms)) }
+            )
+            android.util.Log.d(
+                "TrackerRepository",
+                "SMS sync complete: synced=${result.syncedCount}, failed=${result.failedCount}"
+            )
+            result
+        }
+    }
 
-            for (latestSms in unsyncedLogs) {
-                val smsTimeStr = sdf.format(java.util.Date(latestSms.timestamp))
+    suspend fun syncLocalDataToRemote(): SyncBatchResult = withContext(Dispatchers.IO) {
+        var total = SyncBatchResult()
 
-                val request = com.example.calltracker.data.remote.AddMessageRequest(
+        total += syncUnsyncedCallLogsToApi()
+        total += syncUnsyncedSmsToApi()
+        total += syncWhatsAppChatsToApi()
+        total += syncWhatsAppCallsToApi()
+
+        total += appUsageSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+            if (userId != null) {
+                syncCoordinator.syncPendingAppUsage(
                     userId = userId,
-                    senderId = latestSms.senderNumber,
-                    messageBody = latestSms.messageBody,
-                    timePeriod = smsTimeStr,
-                    isRead = false,
-                    attachmentUrl = null
+                    fetchUnsynced = { dao.getUnsyncedAppUsage().take(50) },
+                    upload = { request -> api.addAppUsage(request) },
+                    markSynced = { syncedUsage -> dao.updateAppUsage(listOf(syncedUsage)) }
                 )
-
-                val response = api.addMessage(request)
-                if (response.isSuccessful) {
-                    android.util.Log.d("TrackerRepository", "Successfully added SMS to API: ${latestSms.messageBody.take(10)}")
-                    val updatedSms = latestSms.copy(isSynced = true)
-                    dao.updateSmsLogs(listOf(updatedSms))
-                } else {
-                    android.util.Log.e("TrackerRepository", "Failed to add SMS to API: ${response.code()}")
-                }
+            } else {
+                SyncBatchResult()
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            android.util.Log.e("TrackerRepository", "Error adding SMS: ${e.message}")
         }
-    }
-    suspend fun syncLocalDataToRemote() = withContext(Dispatchers.IO) {
+
         try {
-            val unsyncedCalls = dao.getUnsyncedCallLogs()
-            if (unsyncedCalls.isNotEmpty()) {
-                val response = api.syncCallLogs(unsyncedCalls)
-                if (response.isSuccessful) {
-                    dao.updateCallLogs(unsyncedCalls.map { it.copy(isSynced = true) })
-                }
-            }
-            
-            val unsyncedSms = dao.getUnsyncedSmsLogs()
-            if (unsyncedSms.isNotEmpty()) {
-                val response = api.syncSmsLogs(unsyncedSms)
-                if (response.isSuccessful) {
-                    dao.updateSmsLogs(unsyncedSms.map { it.copy(isSynced = true) })
-                }
-            }
-            
-            syncWhatsAppChatsToApi()
-            syncWhatsAppCallsToApi()
-            
-            val unsyncedAppUsage = dao.getUnsyncedAppUsage().take(50)
-            if (unsyncedAppUsage.isNotEmpty()) {
-                val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
-                if (userId != null) {
-                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-                    for (usage in unsyncedAppUsage) {
-                        try {
-                            val request = com.example.calltracker.data.remote.AddAppUsageRequest(
-                                userId = userId,
-                                packageName = usage.packageName,
-                                appName = usage.appName,
-                                usageDuration = usage.usageDurationMillis / 1000,
-                                datePeriode = sdf.format(java.util.Date(usage.timestamp))
-                            )
-                            val response = api.addAppUsage(request)
-                            if (response.isSuccessful) {
-                                dao.updateAppUsage(listOf(usage.copy(isSynced = true)))
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
-            }
-            
             val unsyncedInstalledApps = dao.getUnsyncedInstalledApps()
             if (unsyncedInstalledApps.isNotEmpty()) {
                 val response = api.syncInstalledApps(unsyncedInstalledApps)
@@ -356,8 +332,13 @@ class TrackerRepository(private val context: Context) {
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.e("TrackerRepository", "Error syncing installed apps: ${e.message}")
         }
+
+        if (total.hasFailures) {
+            com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
+        }
+        total
     }
 
     suspend fun uploadScreenshot(file: File, timestamp: Long) = withContext(Dispatchers.IO) {
@@ -410,92 +391,47 @@ class TrackerRepository(private val context: Context) {
         }
     }
 
-    suspend fun syncWhatsAppChatsToApi() = withContext(Dispatchers.IO) {
-        try {
-            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId ?: return@withContext
-            val unsyncedChats = dao.getUnsyncedWhatsAppChats().take(20)
-            if (unsyncedChats.isEmpty()) return@withContext
+    suspend fun syncWhatsAppChatsToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        whatsAppChatSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+                ?: return@withLock SyncBatchResult()
 
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-
-            for (chat in unsyncedChats) {
-                val timeStr = sdf.format(java.util.Date(chat.timestamp))
-
-                val request = com.example.calltracker.data.remote.AddWhatsappChatLogRequest(
-                    userId = userId,
-                    diraction = chat.direction,
-                    contactName = chat.contactName,
-                    message = chat.messageText,
-                    createdAt = timeStr
-                )
-
-                val response = api.addWhatsappChatLog(request)
-                if (response.isSuccessful) {
-                    android.util.Log.d("TrackerRepository", "Successfully added WhatsApp chat to API")
-                    val updatedChat = chat.copy(isSynced = true)
-                    dao.updateWhatsAppChats(listOf(updatedChat))
-                } else {
-                    android.util.Log.e("TrackerRepository", "Failed to add WhatsApp chat to API: ${response.code()}")
-                }
+            val result = syncCoordinator.syncPendingWhatsAppChats(
+                userId = userId,
+                fetchUnsynced = { dao.getUnsyncedWhatsAppChats() },
+                upload = { request -> api.addWhatsappChatLog(request) },
+                markSynced = { syncedChat -> dao.updateWhatsAppChats(listOf(syncedChat)) }
+            )
+            if (result.hasFailures) {
+                com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            android.util.Log.e("TrackerRepository", "Error adding WhatsApp chat: ${e.message}")
+            android.util.Log.d(
+                "TrackerRepository",
+                "WhatsApp chats sync complete: synced=${result.syncedCount}, failed=${result.failedCount}"
+            )
+            result
         }
     }
 
-    suspend fun syncWhatsAppCallsToApi() = withContext(Dispatchers.IO) {
-        try {
-            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId ?: return@withContext
-            val unsyncedCalls = dao.getUnsyncedWhatsAppCalls().take(20)
-            if (unsyncedCalls.isEmpty()) return@withContext
+    suspend fun syncWhatsAppCallsToApi(): SyncBatchResult = withContext(Dispatchers.IO) {
+        whatsAppCallSyncMutex.withLock {
+            val userId = com.example.calltracker.data.remote.AuthTokenHolder.userId
+                ?: return@withLock SyncBatchResult()
 
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-
-            for (call in unsyncedCalls) {
-                val timeStr = sdf.format(java.util.Date(call.timestamp))
-                
-                var durationInSeconds = 0
-                try {
-                    val cleanDuration = call.duration.replace(Regex("[^0-9:]"), "").trim()
-                    val parts = cleanDuration.split(":")
-                    if (parts.size == 2) {
-                        durationInSeconds = parts[0].toInt() * 60 + parts[1].toInt()
-                    } else if (parts.size == 3) {
-                        durationInSeconds = parts[0].toInt() * 3600 + parts[1].toInt() * 60 + parts[2].toInt()
-                    } else if (parts.size == 1 && parts[0].isNotEmpty()) {
-                        durationInSeconds = parts[0].toInt()
-                    }
-                    android.util.Log.d("TrackerRepository", "Parsed Duration: Original='${call.duration}', Cleaned='$cleanDuration', Seconds=$durationInSeconds")
-                } catch (e: Exception) {
-                    android.util.Log.e("TrackerRepository", "Error parsing duration: ${call.duration}", e)
-                }
-                
-                val finalContactName = if (call.contactName.isBlank()) "Unknown" else call.contactName
-
-                val request = com.example.calltracker.data.remote.AddWhatsappCallLogRequest(
-                    userId = userId,
-                    diraction = call.direction,
-                    contactName = finalContactName,
-                    callType = call.sessionType,
-                    duration = durationInSeconds,
-                    createdAt = timeStr
-                )
-
-                android.util.Log.d("TrackerRepository", "API Request Body: userId=${request.userId}, direction=${request.diraction}, contactName=${request.contactName}, callType=${request.callType}, duration=${request.duration}, createdAt=${request.createdAt}")
-
-                val response = api.addWhatsappCallLog(request)
-                if (response.isSuccessful) {
-                    android.util.Log.d("TrackerRepository", "Successfully added WhatsApp call to API")
-                    val updatedCall = call.copy(isSynced = true)
-                    dao.updateWhatsAppCalls(listOf(updatedCall))
-                } else {
-                    android.util.Log.e("TrackerRepository", "Failed to add WhatsApp call to API: ${response.code()}")
-                }
+            val result = syncCoordinator.syncPendingWhatsAppCalls(
+                userId = userId,
+                fetchUnsynced = { dao.getUnsyncedWhatsAppCalls() },
+                upload = { request -> api.addWhatsappCallLog(request) },
+                markSynced = { syncedCall -> dao.updateWhatsAppCalls(listOf(syncedCall)) }
+            )
+            if (result.hasFailures) {
+                com.example.calltracker.service.OfflineSyncWorker.enqueueSync(context)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            android.util.Log.e("TrackerRepository", "Error adding WhatsApp call: ${e.message}")
+            android.util.Log.d(
+                "TrackerRepository",
+                "WhatsApp calls sync complete: synced=${result.syncedCount}, failed=${result.failedCount}"
+            )
+            result
         }
     }
 }

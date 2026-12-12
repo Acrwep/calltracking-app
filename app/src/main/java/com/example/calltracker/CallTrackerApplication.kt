@@ -22,5 +22,8 @@ class CallTrackerApplication : Application() {
             val sessionManager = SessionManager(applicationContext)
             sessionManager.userSession.firstOrNull()
         }
+
+        // Resume syncing any pending offline records once connectivity is available
+        com.example.calltracker.service.OfflineSyncWorker.enqueueIfPending(applicationContext)
     }
 }

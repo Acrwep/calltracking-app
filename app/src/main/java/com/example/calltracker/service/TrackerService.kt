@@ -51,6 +51,7 @@ class TrackerService : Service() {
                             
                             // Give Android a moment to write the call log to the provider
                             delay(2000)
+                            // Offline-first: save immediately to Room DB, then sync to API (or queue WorkManager if offline)
                             repository.syncLatestCallLogToApi()
                         }
                     }

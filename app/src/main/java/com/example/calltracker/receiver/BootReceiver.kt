@@ -17,6 +17,7 @@ class BootReceiver : BroadcastReceiver() {
                 context.startService(serviceIntent)
             }
             WatchdogWorker.enqueuePeriodicWork(context)
+            com.example.calltracker.service.OfflineSyncWorker.enqueueIfPending(context)
         }
     }
 }

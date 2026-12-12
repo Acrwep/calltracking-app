@@ -24,7 +24,7 @@ interface TrackerDao {
     @Query("SELECT * FROM call_logs ORDER BY timestamp DESC")
     fun getAllCallLogs(): Flow<List<CallLogEntity>>
 
-    @Query("SELECT * FROM call_logs WHERE isSynced = 0")
+    @Query("SELECT * FROM call_logs WHERE isSynced = 0 ORDER BY timestamp ASC")
     fun getUnsyncedCallLogs(): List<CallLogEntity>
 
     @Query("SELECT COUNT(*) FROM call_logs WHERE timestamp = :timestamp AND phoneNumber = :phoneNumber")
@@ -40,7 +40,7 @@ interface TrackerDao {
     @Query("SELECT * FROM sms_logs ORDER BY timestamp DESC")
     fun getAllSmsLogs(): Flow<List<SmsEntity>>
 
-    @Query("SELECT * FROM sms_logs WHERE isSynced = 0 ORDER BY timestamp DESC")
+    @Query("SELECT * FROM sms_logs WHERE isSynced = 0 ORDER BY timestamp ASC")
     fun getUnsyncedSmsLogs(): List<SmsEntity>
 
     @Query("SELECT * FROM sms_logs WHERE isSynced = 0 AND timestamp > :minTimestamp ORDER BY timestamp DESC")
@@ -144,4 +144,14 @@ interface TrackerDao {
 
     @Update
     fun updateWhatsAppCalls(calls: List<com.example.calltracker.data.local.entity.WhatsAppCallEntity>)
+
+    @Query(
+        "SELECT " +
+            "(SELECT COUNT(*) FROM call_logs WHERE isSynced = 0) + " +
+            "(SELECT COUNT(*) FROM sms_logs WHERE isSynced = 0) + " +
+            "(SELECT COUNT(*) FROM whatsapp_chats WHERE isSynced = 0) + " +
+            "(SELECT COUNT(*) FROM whatsapp_calls WHERE isSynced = 0) + " +
+            "(SELECT COUNT(*) FROM app_usage_logs WHERE isSynced = 0)"
+    )
+    fun countPendingUnsyncedRecords(): Int
 }
