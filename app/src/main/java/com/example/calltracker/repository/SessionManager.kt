@@ -50,6 +50,13 @@ class SessionManager(private val context: Context) {
         }
     }
 
+    suspend fun updateToken(newToken: String) {
+        AuthTokenHolder.token = newToken
+        context.dataStore.edit { preferences ->
+            preferences[TOKEN_KEY] = newToken
+        }
+    }
+
     suspend fun clearSession() {
         AuthTokenHolder.token = null
         AuthTokenHolder.userId = null

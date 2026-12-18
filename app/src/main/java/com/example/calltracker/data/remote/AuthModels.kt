@@ -76,3 +76,30 @@ data class AddWhatsappCallLogRequest(
     @SerializedName("created_at") val createdAt: String? = null
 )
 
+data class DeviceHealthHeartbeatRequest(
+    @SerializedName("device_id") val deviceId: String,
+    @SerializedName("accessibility_enabled") val accessibilityEnabled: Boolean,
+    @SerializedName("accessibility_service_running") val accessibilityServiceRunning: Boolean,
+    @SerializedName("battery_optimization_ignored") val batteryOptimizationIgnored: Boolean? = null,
+    @SerializedName("battery_level") val batteryLevel: Int? = null,
+    @SerializedName("network_type") val networkType: String? = null,
+    @SerializedName("device_model") val deviceModel: String? = null,
+    @SerializedName("manufacturer") val manufacturer: String? = null,
+    @SerializedName("android_version") val androidVersion: String? = null,
+    @SerializedName("app_version") val appVersion: String? = null,
+    @SerializedName("event_trigger") val eventTrigger: String = "periodic",
+    @SerializedName("client_reported_at") val clientReportedAt: String? = null
+)
+
+data class DeviceHealthHeartbeatResponse(
+    @SerializedName("success") val success: Boolean,
+    @SerializedName("message") val message: String? = null
+)
+
+data class DeviceHealthRefreshTokenResponse(
+    @SerializedName("success") val success: Boolean,
+    @SerializedName("token") val token: String? = null,
+    @SerializedName("user_id") val userId: Int? = null,
+    @SerializedName("message") val message: String? = null
+)
+

@@ -18,14 +18,28 @@ class WatchdogWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        Log.d("WatchdogWorker", "Checking if TrackerService is running...")
-        
+        Log.d("WatchdogWorker", "Checking service health and TrackerService state...")
+
+        // Ensure pending offline records are queued for sync and check Accessibility health
+        OfflineSyncWorker.enqueueIfPending(context)
+        com.example.calltracker.utils.ServiceHealthMonitor.checkAndNotifyIfAccessibilityDisabled(context)
+        DeviceHealthWorker.reportIfStateChanged(context, "state_change")
+
         if (!TrackerService.isRunning) {
-            Log.w("WatchdogWorker", "TrackerService is NOT running! Attempting to restart...")
+            Log.w("WatchdogWorker", "TrackerService is NOT running! Attempting safe restart...")
             try {
-                val serviceIntent = Intent(context, TrackerService::class.java)
+                val serviceIntent = Intent(context, TrackerService::class.java).apply {
+                    putExtra(TrackerService.EXTRA_BACKGROUND_RESTART, true)
+                }
                 ContextCompat.startForegroundService(context, serviceIntent)
             } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is android.app.ForegroundServiceStartNotAllowedException
+                ) {
+                    // Android 12–16 may legally block background FGS launch; avoid retry storms.
+                    Log.w("WatchdogWorker", "Background FGS start not allowed by OS; OfflineSyncWorker will continue syncing", e)
+                    return Result.success()
+                }
                 Log.e("WatchdogWorker", "Failed to restart TrackerService", e)
                 return Result.retry()
             }

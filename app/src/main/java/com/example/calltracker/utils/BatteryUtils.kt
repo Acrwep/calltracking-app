@@ -51,11 +51,17 @@ object BatteryUtils {
                 manufacturer.contains("xiaomi") || manufacturer.contains("poco") || manufacturer.contains("redmi") -> {
                     intent.component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
                 }
-                manufacturer.contains("oppo") -> {
+                manufacturer.contains("oppo") || manufacturer.contains("realme") || manufacturer.contains("narzo") -> {
                     intent.component = ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")
                 }
                 manufacturer.contains("vivo") -> {
                     intent.component = ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")
+                }
+                manufacturer.contains("infinix") || manufacturer.contains("tecno") || manufacturer.contains("itel") -> {
+                    intent.component = ComponentName("com.transsion.phonemaster", "com.cyin.himgr.autostart.AutoStartActivity")
+                }
+                manufacturer.contains("samsung") -> {
+                    intent.component = ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity")
                 }
                 manufacturer.contains("letv") -> {
                     intent.component = ComponentName("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity")

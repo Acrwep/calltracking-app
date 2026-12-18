@@ -48,6 +48,8 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                             fullName = authResponse.fullName,
                             mobileNumber = authResponse.mobileNumber
                         )
+                        com.example.calltracker.service.DeviceHealthWorker.enqueuePeriodicWork(getApplication())
+                        com.example.calltracker.service.DeviceHealthWorker.enqueueImmediate(getApplication(), "login")
                         _loginState.value = AuthState.Success(authResponse.message)
                     } else {
                         _loginState.value = AuthState.Error(authResponse?.message ?: "Login failed")

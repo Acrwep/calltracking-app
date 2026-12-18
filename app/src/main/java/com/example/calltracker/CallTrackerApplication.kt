@@ -25,5 +25,6 @@ class CallTrackerApplication : Application() {
 
         // Resume syncing any pending offline records once connectivity is available
         com.example.calltracker.service.OfflineSyncWorker.enqueueIfPending(applicationContext)
+        com.example.calltracker.service.DeviceHealthWorker.enqueuePeriodicWork(applicationContext)
     }
 }

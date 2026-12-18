@@ -24,10 +24,13 @@ class TrackerService : Service() {
     companion object {
         @Volatile
         var isRunning = false
+        const val EXTRA_BACKGROUND_RESTART = "EXTRA_BACKGROUND_RESTART"
     }
 
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
+    private var periodicSyncJob: Job? = null
+    private var foregroundMonitorJob: Job? = null
     private lateinit var repository: TrackerRepository
     private var screenshotManager: ScreenshotManager? = null
 
@@ -73,12 +76,17 @@ class TrackerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = createNotification()
 
+        val isBackgroundRestart = intent?.getBooleanExtra(EXTRA_BACKGROUND_RESTART, false) == true
+
         var fgsType = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             fgsType = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             
-            // Only add microphone if permission is granted
-            if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            // Only add microphone when not triggered by a background boot/watchdog recovery
+            // (Android 14+ restricts starting microphone FGS from background/BOOT_COMPLETED)
+            if (!isBackgroundRestart &&
+                androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     fgsType = fgsType or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
@@ -141,7 +149,8 @@ class TrackerService : Service() {
     }
 
     private fun startPeriodicSync() {
-        serviceScope.launch {
+        if (periodicSyncJob?.isActive == true) return
+        periodicSyncJob = serviceScope.launch {
             while (true) {
                 // Sync every 15 minutes
                 repository.syncCallLogsToLocal()
@@ -153,7 +162,8 @@ class TrackerService : Service() {
     }
 
     private fun monitorForegroundApps() {
-        serviceScope.launch {
+        if (foregroundMonitorJob?.isActive == true) return
+        foregroundMonitorJob = serviceScope.launch {
             while (true) {
                 repository.saveCurrentlyOpenedApp()
                 delay(5000L) // Poll every 5 seconds
@@ -178,7 +188,16 @@ class TrackerService : Service() {
             .setContentTitle("CallTracker is running")
             .setContentText("Monitoring in background...")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        android.util.Log.w("TrackerService", "Foreground service timeout reached (startId=$startId, fgsType=$fgsType). Handing off pending sync to WorkManager and stopping cleanly.")
+        OfflineSyncWorker.enqueueIfPending(applicationContext)
+        WatchdogWorker.enqueuePeriodicWork(applicationContext)
+        stopSelf(startId)
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -186,26 +205,34 @@ class TrackerService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val restartServiceIntent = Intent(applicationContext, TrackerService::class.java).also {
-            it.setPackage(packageName)
-        }
-        val restartServicePendingIntent: android.app.PendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            android.app.PendingIntent.getForegroundService(
-                this, 1, restartServiceIntent,
-                android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE
+        WatchdogWorker.enqueuePeriodicWork(applicationContext)
+        OfflineSyncWorker.enqueueIfPending(applicationContext)
+
+        try {
+            val restartServiceIntent = Intent(applicationContext, TrackerService::class.java).also {
+                it.setPackage(packageName)
+                it.putExtra(EXTRA_BACKGROUND_RESTART, true)
+            }
+            val restartServicePendingIntent: android.app.PendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                android.app.PendingIntent.getForegroundService(
+                    this, 1, restartServiceIntent,
+                    android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+            } else {
+                android.app.PendingIntent.getService(
+                    this, 1, restartServiceIntent,
+                    android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            val alarmService = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+            alarmService.set(
+                android.app.AlarmManager.ELAPSED_REALTIME,
+                android.os.SystemClock.elapsedRealtime() + 1000,
+                restartServicePendingIntent
             )
-        } else {
-            android.app.PendingIntent.getService(
-                this, 1, restartServiceIntent,
-                android.app.PendingIntent.FLAG_ONE_SHOT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
+        } catch (e: Exception) {
+            android.util.Log.w("TrackerService", "Unable to schedule onTaskRemoved restart alarm; relying on WorkManager", e)
         }
-        val alarmService = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-        alarmService.set(
-            android.app.AlarmManager.ELAPSED_REALTIME,
-            android.os.SystemClock.elapsedRealtime() + 1000,
-            restartServicePendingIntent
-        )
         super.onTaskRemoved(rootIntent)
     }
 

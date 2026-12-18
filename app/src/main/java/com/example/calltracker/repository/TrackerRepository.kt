@@ -23,6 +23,7 @@ class TrackerRepository(private val context: Context) {
         // Process-wide mutexes shared across TrackerService, ViewModel, Receivers, and OfflineSyncWorker
         // to prevent duplicate local inserts and concurrent duplicate API uploads.
         private val chatMutex = Mutex()
+        private val whatsAppCallInsertMutex = Mutex()
         private val callLogLocalMutex = Mutex()
         private val smsLocalMutex = Mutex()
         private val callSyncMutex = Mutex()
@@ -203,19 +204,48 @@ class TrackerRepository(private val context: Context) {
         }
     }
 
-    suspend fun insertWhatsAppCall(contactName: String, number: String, direction: String, sessionType: String, duration: String, timestamp: Long) = withContext(Dispatchers.IO) {
-        if (dao.checkWhatsAppCallExistsLoose(contactName, duration, direction) == 0) {
-            val entity = com.example.calltracker.data.local.entity.WhatsAppCallEntity(
-                contactName = contactName,
-                number = number,
-                direction = direction,
-                sessionType = sessionType,
-                duration = duration,
-                timestamp = timestamp,
-                isSynced = false
+    suspend fun insertWhatsAppCall(
+        contactName: String,
+        number: String,
+        direction: String,
+        sessionType: String,
+        duration: String,
+        timestamp: Long,
+        source: WhatsAppCallSource = WhatsAppCallSource.LIVE_SCREEN
+    ) = withContext(Dispatchers.IO) {
+        whatsAppCallInsertMutex.withLock {
+            val recentCalls = dao.getRecentWhatsAppCallsForContact(contactName)
+            val isDuplicate = WhatsAppCallDeduplicator.isDuplicate(
+                candidateContact = contactName,
+                candidateDirection = direction,
+                candidateSessionType = sessionType,
+                candidateDuration = duration,
+                candidateTimestamp = timestamp,
+                source = source,
+                recentExistingCalls = recentCalls
             )
-            dao.insertWhatsAppCall(entity)
-            syncWhatsAppCallsToApi()
+            if (!isDuplicate) {
+                val entity = com.example.calltracker.data.local.entity.WhatsAppCallEntity(
+                    contactName = contactName,
+                    number = number,
+                    direction = direction,
+                    sessionType = sessionType,
+                    duration = duration,
+                    timestamp = timestamp,
+                    isSynced = false
+                )
+                dao.insertWhatsAppCall(entity)
+                android.util.Log.d(
+                    "TrackerRepository",
+                    "Inserted WhatsApp call [$source]: $contactName | $direction | $sessionType | $duration"
+                )
+                syncWhatsAppCallsToApi()
+            } else {
+                android.util.Log.d(
+                    "TrackerRepository",
+                    "Blocked duplicate WhatsApp call [$source]: $contactName | $direction | $sessionType | $duration"
+                )
+            }
         }
     }
 

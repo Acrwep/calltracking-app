@@ -11,6 +11,11 @@ import kotlinx.coroutines.launch
 
 class WhatsAppAccessibilityService : AccessibilityService() {
 
+    companion object {
+        @Volatile
+        var isConnected: Boolean = false
+    }
+
     private val serviceJob = Job()
     private val exceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
         android.util.Log.e("WhatsAppAccessibility", "Coroutine exception", throwable)
@@ -28,10 +33,13 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     private var callSessionType = "Unknown"
     private var callDuration = "00:00"
     private var callStartTime = 0L
+    private var sawCallProgress = false
+    private var callEndFinalizeJob: Job? = null
 
     // State to avoid inserting old messages/calls already on screen
     private val processedMessages = mutableSetOf<Int>()
     private val initializedChats = mutableSetOf<String>()
+    private val initializedCallChats = mutableSetOf<String>()
     private val processedCalls = mutableSetOf<Int>()
     private var lastInputText: String? = null
     private var pendingSentText: String? = null
@@ -58,6 +66,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        isConnected = true
+        com.example.calltracker.utils.ServiceHealthMonitor.recordTrackingEvent(applicationContext)
+        DeviceHealthWorker.enqueueImmediate(applicationContext, "state_change")
         android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service connected at ${System.currentTimeMillis()}")
         android.util.Log.d("WhatsAppAccessibility", "onServiceConnected called")
         repository = TrackerRepository(applicationContext)
@@ -79,6 +90,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        isConnected = false
+        DeviceHealthWorker.enqueueImmediate(applicationContext, "state_change")
         android.util.Log.d("POCO_DEBUG_LIFECYCLE", "Service unbound. Intent: $intent")
         return super.onUnbind(intent)
     }
@@ -241,13 +254,26 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val isCalling = visibleTexts.any { it.contains("Calling", ignoreCase = true) }
             
             val hasEndCallBtnId = viewIds.any { it.contains("end_call_btn") || it.contains("reject_btn") }
+            val hasAnswerBtnId = viewIds.any { it.contains("answer_btn") || it.contains("accept_btn") }
             val hasEndCallText = visibleTexts.any { it.equals("End call", ignoreCase = true) }
             val hasEndCallBtn = hasEndCallBtnId || hasEndCallText
             
-            // Heuristic to detect if we are in a chat bubble vs a real call screen.
-            // Chat bubbles usually have "Type a message", "Message", or an attachment button.
+            // Heuristic to detect if we are in a chat screen vs a real call screen.
+            // Chat screens have "Message" / "Type a message" entry box or conversation toolbar.
             val isChatScreen = visibleTexts.any { it.equals("Message", ignoreCase = true) } || 
                                viewIds.any { it.contains("entry") || it.contains("conversation_contact_name") }
+
+            // Strictly never treat a chat screen as a live call screen (prevents scraping link preview
+            // titles like "careerfast.in" from chat messages as call contacts).
+            if (isChatScreen) {
+                if (isCallActive && callEndFinalizeJob?.isActive != true) {
+                    callEndFinalizeJob = serviceScope.launch {
+                        kotlinx.coroutines.delay(2500L)
+                        finalizeActiveWhatsAppCall()
+                    }
+                }
+                return
+            }
                                
             var currentDuration = ""
             var currentContact = "Unknown"
@@ -259,9 +285,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 if (number != null) currentNumber = number
             }
             
-            // We are on a call screen if we see strong indicators AND we are NOT on a chat screen.
-            // If we are on a chat screen, the generic "Voice call" text from a bubble shouldn't trigger it.
-            val onCallScreen = (!isChatScreen && (isVoiceCall || isVideoCall || currentDuration.isNotEmpty())) || 
+            // We are on a call screen ONLY when NOT on a chat screen and strong call UI indicators exist.
+            val onCallScreen = isVoiceCall || isVideoCall || currentDuration.isNotEmpty() ||
                                isRinging || isCalling || hasEndCallBtn
                                
             if (isVoiceCall || isVideoCall || isRinging || isCalling || hasEndCallBtn || currentDuration.isNotEmpty()) {
@@ -274,6 +299,14 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             }
 
             if (onCallScreen) {
+                // Cancel any pending debounced call-end finalization because we are still on the call screen
+                callEndFinalizeJob?.cancel()
+                callEndFinalizeJob = null
+
+                if (isCalling || isRinging || currentDuration.isNotEmpty()) {
+                    sawCallProgress = true
+                }
+
                 if (!isCallActive) {
                     android.util.Log.d("WhatsAppAccessibility", "STATE TRANSITION: CALL STARTED")
                     isCallActive = true
@@ -285,7 +318,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     if (isVideoCall) callSessionType = "Video Call"
                     
                     if (isCalling) callDirection = "Outgoing"
-                    else if (isRinging) callDirection = "Incoming"
+                    else if (hasAnswerBtnId) callDirection = "Incoming"
+                    else if (isRinging) callDirection = "Outgoing" // WhatsApp shows "Ringing" on outgoing calls once callee rings
                     else callDirection = "Unknown"
                 } else {
                     if (currentContact != "Unknown" && callContactName == "Unknown") callContactName = currentContact
@@ -295,56 +329,68 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     
                     if (isCalling) {
                         callDirection = "Outgoing"
-                    } else if (isRinging && callDirection != "Outgoing") {
+                    } else if (hasAnswerBtnId && callDirection != "Outgoing") {
                         callDirection = "Incoming"
                     }
                     
                     if (currentDuration.isNotEmpty()) callDuration = currentDuration
                 }
             } else {
-                if (isCallActive) {
-                    android.util.Log.d("WhatsAppAccessibility", "STATE TRANSITION: CALL ENDED")
-                    val finalDuration = callDuration
-                    val finalDirection = if (callDirection == "Unknown") "Incoming" else callDirection
-                    
-                    val finalContact = if (callContactName == "Unknown" || callContactName == "Me") {
-                        if (currentChatName != "Unknown") currentChatName else "WhatsApp Caller"
-                    } else {
-                        callContactName
+                if (isCallActive && callEndFinalizeJob?.isActive != true) {
+                    // Debounce call-end by 2.5s so momentary overlays/layout flickers mid-call
+                    // do not split one call into multiple partial-duration records (e.g. 9s, 11s, 12s).
+                    callEndFinalizeJob = serviceScope.launch {
+                        kotlinx.coroutines.delay(2500L)
+                        finalizeActiveWhatsAppCall()
                     }
-                    
-                    val finalSessionType = if (callSessionType == "Unknown") "Voice Call" else callSessionType
-                    val finalTimestamp = callStartTime
-                    val finalNumber = callNumber
-                    
-                    android.util.Log.d("WhatsAppAccessibility", "Saving Call: $finalContact | $finalDirection | $finalSessionType | $finalDuration")
-                    
-                    if (finalDuration.isNotEmpty() && finalDuration != "00:00" && finalDuration != "0:00") {
-                        serviceScope.launch {
-                            repository.insertWhatsAppCall(
-                                contactName = finalContact,
-                                number = finalNumber,
-                                direction = finalDirection,
-                                sessionType = finalSessionType,
-                                duration = finalDuration,
-                                timestamp = finalTimestamp
-                            )
-                        }
-                    } else {
-                        android.util.Log.d("WhatsAppAccessibility", "Call Rejected: Duration was 00:00")
-                    }
-                    
-                    isCallActive = false
-                    callContactName = "Unknown"
-                    callNumber = "Unknown"
-                    callDirection = "Unknown"
-                    callSessionType = "Unknown"
-                    callDuration = "00:00"
-                    callStartTime = 0L
                 }
             }
         } catch (e: Exception) {
             android.util.Log.e("WhatsAppAccessibility", "Error tracking call", e)
+        }
+    }
+
+    private suspend fun finalizeActiveWhatsAppCall() {
+        if (!isCallActive) return
+        android.util.Log.d("WhatsAppAccessibility", "STATE TRANSITION: CALL ENDED (debounced)")
+        val finalDuration = callDuration
+        val finalDirection = if (callDirection == "Unknown") "Incoming" else callDirection
+
+        val finalContact = if (callContactName == "Unknown" || callContactName == "Me") {
+            if (currentChatName != "Unknown") currentChatName else "WhatsApp Caller"
+        } else {
+            callContactName
+        }
+
+        val finalSessionType = if (callSessionType == "Unknown") "Voice Call" else callSessionType
+        val finalTimestamp = callStartTime
+        val finalNumber = callNumber
+        val hasConnectedDuration = finalDuration.isNotEmpty() && finalDuration != "00:00" && finalDuration != "0:00"
+
+        isCallActive = false
+        callContactName = "Unknown"
+        callNumber = "Unknown"
+        callDirection = "Unknown"
+        callSessionType = "Unknown"
+        callDuration = "00:00"
+        callStartTime = 0L
+        sawCallProgress = false
+        callEndFinalizeJob = null
+
+        // Only save connected/answered calls (duration > 0); do not log ringing-only 00:00 states
+        if (hasConnectedDuration && !looksLikeUrlOrDomain(finalContact)) {
+            android.util.Log.d("WhatsAppAccessibility", "Saving Live Call: $finalContact | $finalDirection | $finalSessionType | $finalDuration")
+            repository.insertWhatsAppCall(
+                contactName = finalContact,
+                number = finalNumber,
+                direction = finalDirection,
+                sessionType = finalSessionType,
+                duration = finalDuration,
+                timestamp = finalTimestamp,
+                source = com.example.calltracker.repository.WhatsAppCallSource.LIVE_SCREEN
+            )
+        } else {
+            android.util.Log.d("WhatsAppAccessibility", "Skipped non-connected/invalid live call: contact='$finalContact', duration='$finalDuration'")
         }
     }
     
@@ -371,12 +417,16 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             callback(text, null, null)
         }
         
-        // Try to identify phone numbers vs contact names
-        if (node.viewIdResourceName?.endsWith("id/name") == true || node.viewIdResourceName?.endsWith("id/title") == true) {
-            if (text.isNotEmpty() && !text.matches(Regex(".*\\d{5}.*"))) {
-                callback(null, text, null)
-            } else if (text.matches(Regex(".*\\d{5}.*"))) {
-                callback(null, null, text)
+        // Try to identify phone numbers vs contact names on the call screen only.
+        // Explicitly ignore URLs/domains (e.g. "careerfast.in") so link previews are never captured as caller names.
+        val resId = node.viewIdResourceName ?: ""
+        if (resId.endsWith("id/name") || resId.endsWith("id/contact_name") || resId.endsWith("id/caller_name")) {
+            if (text.isNotEmpty() && !looksLikeUrlOrDomain(text)) {
+                if (!text.matches(Regex(".*\\d{5}.*"))) {
+                    callback(null, text, null)
+                } else {
+                    callback(null, null, text)
+                }
             }
         }
 
@@ -506,9 +556,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             rootNode.getBoundsInScreen(rootRect)
             val screenCenter = rootRect.width() / 2
 
-            val isNewChat = !initializedChats.contains(currentChatName)
+            val isNewChat = !initializedCallChats.contains(currentChatName)
 
             var baseTimestamp = System.currentTimeMillis()
+            val bubbleOccurrences = mutableMapOf<String, Int>()
 
             for (node in allCallNodes) {
                 val text = node.text?.toString() ?: continue
@@ -518,42 +569,57 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 
                 val sessionType = if (text == "Voice call") "Voice Call" else "Video Call"
                 
-                // Use screen positioning to determine if the bubble is Incoming (Left) or Outgoing (Right)
+                // Use bubble center positioning (matching chat message extraction) for accurate Incoming vs Outgoing
                 val rect = android.graphics.Rect()
                 node.getBoundsInScreen(rect)
-                val isOutgoing = rect.left > screenCenter
+                val isOutgoing = rootRect.width() > 0 && rect.centerX() > screenCenter
                 val direction = if (isOutgoing) "Outgoing" else "Incoming"
                 val contactName = currentChatName
                 
-                var durationStr = "00:00"
+                var durationStr: String? = null
+                var bubbleTimeStr = ""
                 var bubbleParent = node.parent
                 // Go up a few levels to capture the sibling text nodes within the same chat bubble
                 for (i in 0..3) {
                     if (bubbleParent == null) break
-                    val extracted = findDurationInBubble(bubbleParent)
-                    if (extracted != null) {
-                        durationStr = extracted
-                        break
+                    if (durationStr == null) {
+                        val extracted = findDurationInBubble(bubbleParent)
+                        if (extracted != null) {
+                            durationStr = extracted
+                        }
                     }
+                    if (bubbleTimeStr.isEmpty()) {
+                        bubbleTimeStr = findTimeInBubble(bubbleParent) ?: ""
+                    }
+                    if (durationStr != null && bubbleTimeStr.isNotEmpty()) break
                     bubbleParent = bubbleParent.parent
                 }
                 
-                val finalDuration = parseDuration(durationStr)
+                // Only record actual connected calls (duration > 0); skip ringing/no-answer/missed 00:00 bubbles
+                val finalDuration = parseDuration(durationStr ?: "00:00")
                 if (finalDuration == "00:00") continue
+
+                // Skip old historical call bubbles when scrolling chat history (only accept bubbles from the last 2 minutes)
+                if (bubbleTimeStr.isNotEmpty() && !isBubbleTimeRecent(bubbleTimeStr)) {
+                    continue
+                }
                 
-                val hash = "$contactName|$direction|$sessionType|$finalDuration".hashCode()
+                val baseKey = "$contactName|$direction|$sessionType|$finalDuration|$bubbleTimeStr"
+                val occ = bubbleOccurrences.getOrDefault(baseKey, 0) + 1
+                bubbleOccurrences[baseKey] = occ
+                val hash = "$baseKey|$occ".hashCode()
                 if (processedCalls.contains(hash)) {
                     continue
                 }
                 processedCalls.add(hash)
 
                 if (isNewChat) {
-                    continue // Skip saving old call bubbles on first open
+                    continue // Skip saving old call bubbles already in chat history on first open
                 }
 
                 val msgTimestamp = baseTimestamp++
                 
-                android.util.Log.d("WhatsAppAccessibility", "Chat Bubble Call Detected: $direction | $sessionType | $finalDuration | Outgoing=$isOutgoing")
+                android.util.Log.d("WhatsAppAccessibility", "Chat Bubble Call Detected: $direction | $sessionType | $finalDuration | time=$bubbleTimeStr | Outgoing=$isOutgoing")
                 
                 serviceScope.launch {
                     android.util.Log.d("WhatsAppAccessibility", "Saving Call from Bubble: $contactName | $direction | $sessionType | $finalDuration")
@@ -563,9 +629,14 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                         direction = direction,
                         sessionType = sessionType,
                         duration = finalDuration,
-                        timestamp = msgTimestamp
+                        timestamp = msgTimestamp,
+                        source = com.example.calltracker.repository.WhatsAppCallSource.CHAT_BUBBLE
                     )
                 }
+            }
+
+            if (isNewChat) {
+                initializedCallChats.add(currentChatName)
             }
         } catch (e: Exception) {
             android.util.Log.e("WhatsAppAccessibility", "Error extracting calls from bubbles", e)
@@ -581,6 +652,54 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val child = node.getChild(i)
             if (child != null) {
                 val res = findDurationInBubble(child)
+                if (res != null) return res
+            }
+        }
+        return null
+    }
+
+    private fun looksLikeUrlOrDomain(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("www.", ignoreCase = true)
+        ) {
+            return true
+        }
+        // Single-token domain names like "careerfast.in", "threads.com", "x.com"
+        return !trimmed.contains(" ") && trimmed.matches(Regex("^[A-Za-z0-9-]+\\.[A-Za-z]{2,}(/.*)?$"))
+    }
+
+    private fun isBubbleTimeRecent(bubbleTimeStr: String, maxAgeMinutes: Int = 2): Boolean {
+        return try {
+            val normalized = bubbleTimeStr.trim().uppercase(java.util.Locale.US)
+            val pattern = if (normalized.contains("AM") || normalized.contains("PM")) "h:mm a" else "H:mm"
+            val sdf = java.text.SimpleDateFormat(pattern, java.util.Locale.US)
+            val parsedDate = sdf.parse(normalized) ?: return true
+
+            val parsedCal = java.util.Calendar.getInstance().apply { time = parsedDate }
+            val nowCal = java.util.Calendar.getInstance()
+            val nowMinutes = nowCal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + nowCal.get(java.util.Calendar.MINUTE)
+            val bubbleMinutes = parsedCal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + parsedCal.get(java.util.Calendar.MINUTE)
+
+            var diff = kotlin.math.abs(nowMinutes - bubbleMinutes)
+            if (diff > 12 * 60) diff = 24 * 60 - diff // handle midnight wrap
+            diff <= maxAgeMinutes
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun findTimeInBubble(node: AccessibilityNodeInfo): String? {
+        val text = node.text?.toString()?.trim() ?: ""
+        if (text.matches(Regex("^\\d{1,2}:\\d{2}(\\s*[AaPp][Mm])?$"))) {
+            return text
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i)
+            if (child != null) {
+                val res = findTimeInBubble(child)
                 if (res != null) return res
             }
         }
@@ -610,6 +729,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     
     override fun onDestroy() {
         super.onDestroy()
+        isConnected = false
         android.util.Log.d("WhatsAppAccessibility", "onDestroy called")
         serviceJob.cancel()
     }

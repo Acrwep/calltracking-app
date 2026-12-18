@@ -65,4 +65,12 @@ interface ApiService {
 
     @POST("api/add-whatsapp-call-logs")
     suspend fun addWhatsappCallLog(@Body request: AddWhatsappCallLogRequest): Response<Void>
+
+    @POST("api/device-health/heartbeat")
+    suspend fun sendDeviceHealthHeartbeat(
+        @Body request: DeviceHealthHeartbeatRequest
+    ): Response<DeviceHealthHeartbeatResponse>
+
+    @POST("api/device-health/refresh-token")
+    suspend fun refreshDeviceHealthToken(): Response<DeviceHealthRefreshTokenResponse>
 }
